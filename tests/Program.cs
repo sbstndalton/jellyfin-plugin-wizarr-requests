@@ -22,7 +22,7 @@ builder.Services.AddAuthentication("Synthetic").AddScheme<AuthenticationSchemeOp
 builder.Services.AddAuthorization(o => o.AddPolicy(Policies.RequiresElevation, p => p.RequireAuthenticatedUser().RequireRole("admin")));
 var app = builder.Build();
 app.UseAuthentication(); app.UseAuthorization(); app.MapControllers();
-var creations = 0; var remoteFailure = false;
+var creations = 0; var remoteFailure = false; var remoteStatus = 0;
 JsonElement lastPayload = default;
 app.MapPost("/fake/api/invitations", async (HttpRequest request) => {
     if (request.Headers["X-API-Key"] != "synthetic-integration-key") return Results.Unauthorized();
@@ -30,6 +30,7 @@ app.MapPost("/fake/api/invitations", async (HttpRequest request) => {
     using var json = await JsonDocument.ParseAsync(request.Body); lastPayload = json.RootElement.Clone();
     await Task.Delay(100);
     if (remoteFailure) return Results.StatusCode(500);
+    if (remoteStatus != 0) return Results.StatusCode(remoteStatus);
     return Results.Json(new { invitation = new { code = "SYNTH12345", expires = "2026-10-25T12:00:00Z" } }, statusCode: 201);
 });
 var cleanupMode = "normal"; var seerrDeletes = 0; var seerrLookups = 0; var deletedSeerrId = 0;
@@ -90,6 +91,26 @@ try
     var uncertain = store.Submit(input with { Name="Uncertain applicant" },"synthetic-three",DateTimeOffset.UtcNow);
     Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/approve",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.BadGateway && store.Status(uncertain.Id,uncertain.Token).Status == "review-required", "uncertain remote response requires manual review");
     Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/approve",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.Conflict && creations == 2, "uncertain approval is never blindly retried");
+    Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/reopen",HttpMethod.Post,"user")).StatusCode == HttpStatusCode.Forbidden, "regular user cannot reopen a request");
+    Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/reopen",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.OK && store.Status(uncertain.Id,uncertain.Token) is { Status: "pending", ReviewNote: "" }, "administrator puts a checked request back in the queue");
+    Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/reopen",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.Conflict, "only a request that needs review can be reopened");
+    Check((await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/approve",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.BadGateway && (await Call($"/WizarrRequests/admin/requests/{uncertain.Id}/decline",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.OK, "a request that needs review can be declined");
+    remoteFailure = false;
+    var refused = store.Submit(input with { Name="Refused applicant" },"synthetic-refused",DateTimeOffset.UtcNow);
+    async Task<bool> StaysPending(string expected)
+    {
+        var reply = await Call($"/WizarrRequests/admin/requests/{refused.Id}/approve",HttpMethod.Post,"admin");
+        return reply.StatusCode == HttpStatusCode.BadGateway && (await Json(reply)).GetProperty("error").GetString()!.Contains(expected) && store.Status(refused.Id,refused.Token).Status == "pending";
+    }
+    Plugin.Instance.Configuration.WizarrApiKey = "mistyped";
+    Check(await StaysPending("API key"), "a refused API key leaves the request pending and says why");
+    Plugin.Instance.Configuration.WizarrApiKey = "synthetic-integration-key";
+    foreach (var code in new[] { 302, 400, 404 }) { remoteStatus = code; Check(await StaysPending($"HTTP {code}"), $"HTTP {code} from Wizarr leaves the request pending"); }
+    remoteStatus = 0;
+    var working = Plugin.Instance.Configuration.WizarrApiUrl; Plugin.Instance.Configuration.WizarrApiUrl = "http://127.0.0.1:1";
+    Check(await StaysPending("could not be reached"), "an unreachable Wizarr leaves the request pending");
+    Plugin.Instance.Configuration.WizarrApiUrl = working;
+    Check((await Call($"/WizarrRequests/admin/requests/{refused.Id}/approve",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.OK && store.Status(refused.Id,refused.Token).ReviewNote == "", "the same request is approved once Wizarr works");
     Plugin.Instance.Configuration.PrefillUsername=true;
     Plugin.Instance.Configuration.LibraryIds=[];
     var unconfigured=store.Submit(input with {Name="Unconfigured applicant"},"synthetic-four",DateTimeOffset.UtcNow);
@@ -109,6 +130,7 @@ try
     try { _=new RequestStore(directory); throw new Exception("Queue corruption silently accepted"); } catch(JsonException){Check(true,"corrupt queue fails closed");}
     var cleanup = new SeerrCleanupStore(directory);
     var processor = new SeerrCleanupProcessor(cleanup, new SeerrCleanupClient(), Microsoft.Extensions.Logging.Abstractions.NullLogger<SeerrCleanupProcessor>.Instance);
+    var errors = new CountingLogger();
     var config = Plugin.Instance.Configuration; config.SeerrApiUrl = address + "/fake"; config.SeerrApiKey = "synthetic-seerr-key";
     var removed = Guid.NewGuid(); cleanup.Enqueue(removed); cleanup.Enqueue(removed);
     Check(new SeerrCleanupStore(directory).List().Count == 1, "deleted-user queue persists and deduplicates events");
@@ -135,6 +157,9 @@ try
     File.WriteAllText(Directory.GetFiles(Path.Combine(directory,"seerr-cleanup"),"*.json").First(), "corrupt");
     calls = seerrLookups; await processor.RunOnce(config, _ => false);
     Check(seerrLookups == calls, "corrupt cleanup queue fails closed before any remote deletion");
+    var noisy = new SeerrCleanupProcessor(cleanup, new SeerrCleanupClient(), errors);
+    for (var i = 0; i < 3; i++) await noisy.RunOnce(config, _ => false);
+    Check(errors.Count == 1, "corrupt cleanup queue is reported once, not every few seconds");
     Check(SeerrHandoff.PublicUrl("https://requests.example.invalid/") == "https://requests.example.invalid", "handoff public URL is canonical HTTPS");
     Check(new[]{"http://requests.example.invalid", "https://name:pass@requests.example.invalid", "https://requests.example.invalid/?token=x", "https://requests.example.invalid/#token"}.All(x => SeerrHandoff.PublicUrl(x) is null), "unsafe handoff public URLs rejected");
     config.SeerrHandoffEnabled = false; config.SeerrPublicUrl = "https://requests.example.invalid";
@@ -158,4 +183,12 @@ public sealed class SyntheticAuth(IOptionsMonitor<AuthenticationSchemeOptions> o
         var claims=new[]{new Claim(ClaimTypes.Name,"Synthetic administrator"),new Claim(ClaimTypes.Role,role)};
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims,Scheme.Name)),Scheme.Name)));
     }
+}
+
+public sealed class CountingLogger : ILogger<SeerrCleanupProcessor>
+{
+    public int Count { get; private set; }
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) => Count++;
 }

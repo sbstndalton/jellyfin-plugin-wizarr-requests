@@ -14,11 +14,11 @@ test('movie requires actual digital/disc date, never cinema+90day fallback', () 
   for (const metadata of [{ id:1, digitalRelease:'2026-10-19' },{ id:1, inCinemas:'2020-01-01' },{ id:1 },{ id:1,digitalRelease:'invalid' }]) assert.throws(() => verifyRelease('radarr', movie, metadata, NOW), Held);
 });
 test('unknown, broadcast, cam and screener sources fail closed', () => {
-  for (const name of ['SDTV','HDTV-1080p','CAM','Telesync','DVDSCR','Unknown','']) {
+  for (const name of ['SDTV','HDTV-1080p','Raw-HD','REGIONAL','CAM','Telesync','DVDSCR','Unknown','']) {
     const p = structuredClone(movie); p.parsedMovieInfo.quality.quality.name = name;
     assert.throws(() => verifyRelease('radarr', p, { id:1,digitalRelease:'2000-01-01' }, NOW), Held);
   }
-  for (const name of ['DVD','WEBDL-480p','WEBRip-2160p','Bluray-1080p Remux']) {
+  for (const name of ['DVD','DVD-R','WEBDL-480p','WEBRip-2160p','Bluray-1080p Remux','Remux-1080p','Remux-2160p','BR-DISK']) {
     const p = structuredClone(movie); p.parsedMovieInfo.quality.quality.name = name;
     verifyRelease('radarr', p, { id:1,physicalRelease:'2000-01-01' }, NOW);
   }
@@ -75,4 +75,12 @@ test('metadata outage returns held response without contacting download client',
   const guard=createServer('sonarr',{qbittorrentUrl:'http://127.0.0.1:1/',sonarr:{}},{check:async()=>{throw new Error('synthetic outage');},request:()=>{assert.fail('Must not forward');}});
   guard.listen(0,'127.0.0.1');await once(guard,'listening');t.after(()=>guard.close());
   const r=await fetch('http://127.0.0.1:'+guard.address().port+'/api/v2/torrents/add',{method:'POST',body:new URLSearchParams({urls:'magnet:?xt=x&dn=Future'})});assert.equal(r.status,503);
+});
+test('an answer that qBittorrent breaks off ends the request instead of leaving it waiting',async(t)=>{
+  const upstream=http.createServer((_req,res)=>{res.writeHead(200,{'Content-Length':1000});res.write('{');setTimeout(()=>res.socket.destroy(),20);});
+  upstream.listen(0,'127.0.0.1');await once(upstream,'listening');t.after(()=>upstream.close());
+  const guard=createServer('radarr',{qbittorrentUrl:'http://127.0.0.1:'+upstream.address().port+'/',radarr:{}});
+  guard.listen(0,'127.0.0.1');await once(guard,'listening');t.after(()=>guard.close());
+  const r=await fetch('http://127.0.0.1:'+guard.address().port+'/api/v2/torrents/info',{signal:AbortSignal.timeout(5000)});
+  await assert.rejects(r.text(),error=>error.name!=='TimeoutError');
 });

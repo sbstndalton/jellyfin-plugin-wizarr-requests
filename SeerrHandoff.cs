@@ -8,6 +8,9 @@ namespace Jellyfin.Plugin.WizarrRequests;
 
 public static class SeerrHandoff
 {
+    // A new plugin version must not run with a script that the browser kept from the old one.
+    private static readonly string Version = typeof(SeerrHandoff).Assembly.GetName().Version!.ToString(3);
+
     public static string? PublicUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri)
         && uri.Scheme == "https" && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0
         ? uri.AbsoluteUri.TrimEnd('/') : null;
@@ -18,7 +21,7 @@ public static class SeerrHandoff
         var html = input.Contents;
         if (!Plugin.Instance.Configuration.SeerrHandoffEnabled || PublicUrl(Plugin.Instance.Configuration.SeerrPublicUrl) is null || html.Contains("data-wizarr-seerr-handoff")) return html;
         var end = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
-        return end < 0 ? html : html.Insert(end, "<script data-wizarr-seerr-handoff defer src=\"../WizarrRequests/seerr-handoff.js?v=1.2.1\"></script>");
+        return end < 0 ? html : html.Insert(end, $"<script data-wizarr-seerr-handoff defer src=\"../WizarrRequests/seerr-handoff.js?v={Version}\"></script>");
     }
 }
 

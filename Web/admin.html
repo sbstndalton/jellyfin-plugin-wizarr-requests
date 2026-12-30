@@ -40,28 +40,44 @@
     async function api(path,method='GET'){
       return await ApiClient.ajax({type:method,url:ApiClient.getUrl('WizarrRequests/admin/'+path),dataType:'json'});
     }
+    // ApiClient rejects with the server's response, which says what went wrong.
+    async function reason(error){
+      try{return (await error.json()).error;}catch{return '';}
+    }
+    const actions={
+      approve:['Approve and create invitation',r=>`Approve ${r.name} and create a single-use invitation?`],
+      reopen:['No invitation in Wizarr: back to the queue',r=>`Did you check Wizarr, and is there no invitation for ${r.name}? The request goes back to the queue.`],
+      decline:['Decline',r=>`Decline ${r.name}’s request?`]
+    };
+    const offered={pending:['approve','decline'],'review-required':['reopen','decline']};
+    // The Wizarr fields are needed to accept requests. The Seerr options work without them.
+    function requireWizarr(){
+      for(const id of ['wrApiUrl','wrPublicUrl','wrKey','wrServerId','wrLibraries'])$(id).required=$('wrEnabled').checked;
+    }
     async function refresh(){
       notify('Loading requests…');
       try{
         const requests=await api('requests'); $('wrQueue').replaceChildren();
-        const pending=requests.filter(r=>r.status==='pending').length;
-        notify(requests.length?`${pending} pending · ${requests.length} total`:'No requests yet.');
+        const pending=requests.filter(r=>offered[r.status]).length;
+        notify(requests.length?`${pending} waiting for you · ${requests.length} total`:'No requests yet.');
         for(const r of requests){
           const section=document.createElement('section');section.style.cssText='margin:2rem 0;padding-bottom:1.5rem;border-bottom:1px solid #647185';
           const title=document.createElement('h2');title.textContent=r.name+' · '+r.status;section.append(title);
           for(const text of ['Requested '+new Date(r.created).toLocaleString(),r.note,r.reviewNote]){
             if(!text)continue;const p=document.createElement('p');p.textContent=text;p.style.overflowWrap='anywhere';section.append(p);
           }
-          if(r.status==='pending'){
-            for(const [action,label] of [['approve','Approve and create invitation'],['decline','Decline']]){
-              const button=document.createElement('button');button.type='button';button.className='raised emby-button';button.textContent=label;button.style.marginRight='.8rem';
-              button.addEventListener('click',async()=>{
-                if(!window.confirm(action==='approve'?`Approve ${r.name} and create a single-use invitation?`:`Decline ${r.name}’s request?`))return;
-                for(const b of section.querySelectorAll('button'))b.disabled=true;
-                try{await api('requests/'+encodeURIComponent(r.id)+'/'+action,'POST');await refresh();}
-                catch{notify('Could not confirm the decision. Refresh the queue; if review is required, inspect Wizarr before retrying.');}
-              });section.append(button);
-            }
+          for(const action of offered[r.status]||[]){
+            const [label,question]=actions[action];
+            const button=document.createElement('button');button.type='button';button.className='raised emby-button';button.textContent=label;button.style.marginRight='.8rem';
+            button.addEventListener('click',async()=>{
+              if(!window.confirm(question(r)))return;
+              for(const b of section.querySelectorAll('button'))b.disabled=true;
+              try{await api('requests/'+encodeURIComponent(r.id)+'/'+action,'POST');await refresh();}
+              catch(e){
+                const text=await reason(e)||'Could not confirm the decision. If review is required, inspect Wizarr before retrying.';
+                await refresh();notify(text);
+              }
+            });section.append(button);
           }
           if(r.invitationUrl){
             const link=document.createElement('a');link.textContent='Open invitation';link.href=r.invitationUrl;link.target='_blank';link.rel='noreferrer noopener';section.append(link);
@@ -75,15 +91,16 @@
     page.addEventListener('pageshow',async()=>{
       try{const c=await ApiClient.getPluginConfiguration(pluginId);$('wrEnabled').checked=c.Enabled;$('wrPrefill').checked=!!c.PrefillUsername;$('wrSeerrHandoff').checked=!!c.SeerrHandoffEnabled;$('wrSeerrPublic').value=c.SeerrPublicUrl||'';$('wrSeerrCleanup').checked=!!c.SeerrCleanupEnabled;$('wrSeerrUrl').value=c.SeerrApiUrl||'';$('wrSeerrKey').value=c.SeerrApiKey||'';
         for(const [id,key] of [['wrServerName','ServerName'],['wrApiUrl','WizarrApiUrl'],['wrPublicUrl','WizarrPublicUrl'],['wrKey','WizarrApiKey'],['wrServerId','ServerId']])$(id).value=c[key];
-        $('wrLibraries').value=(c.LibraryIds||[]).join(','); await refresh();
+        $('wrLibraries').value=(c.LibraryIds||[]).join(','); requireWizarr(); await refresh();
       }catch{notify('Unable to load settings. An administrator login is required.');}
     });
     $('wrRefresh').addEventListener('click',refresh);
+    $('wrEnabled').addEventListener('change',requireWizarr);
     $('wrSettings').addEventListener('submit',async e=>{e.preventDefault();
       try{const c=await ApiClient.getPluginConfiguration(pluginId);c.Enabled=$('wrEnabled').checked;c.PrefillUsername=$('wrPrefill').checked;c.SeerrHandoffEnabled=$('wrSeerrHandoff').checked;c.SeerrPublicUrl=$('wrSeerrPublic').value.trim();c.SeerrCleanupEnabled=$('wrSeerrCleanup').checked;c.SeerrApiUrl=$('wrSeerrUrl').value.trim();c.SeerrApiKey=$('wrSeerrKey').value.trim();
         for(const [id,key] of [['wrServerName','ServerName'],['wrApiUrl','WizarrApiUrl'],['wrPublicUrl','WizarrPublicUrl'],['wrKey','WizarrApiKey']])c[key]=$(id).value.trim();
-        c.ServerId=Number($('wrServerId').value);c.LibraryIds=$('wrLibraries').value.split(',').map(x=>Number(x.trim()));
-        if(!c.LibraryIds.length||c.LibraryIds.some(x=>!Number.isInteger(x)||x<1))throw Error('Invalid libraries');
+        c.ServerId=Number($('wrServerId').value);c.LibraryIds=$('wrLibraries').value.split(',').filter(x=>x.trim()).map(Number);
+        if((c.Enabled&&!c.LibraryIds.length)||c.LibraryIds.some(x=>!Number.isInteger(x)||x<1))throw Error('Invalid libraries');
         await ApiClient.updatePluginConfiguration(pluginId,c);notify('Settings saved.');
       }catch{notify('Unable to save. Check the connection settings and library IDs.');}
     });

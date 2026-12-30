@@ -109,12 +109,19 @@ public sealed class RequestStore
 
     public void CompleteApproval(string id, string invitationUrl, DateTimeOffset? expires) => Update(id, r => {
         if (r.Status != "approving") throw new RequestError(409, "Approval state changed; inspect Wizarr before retrying.");
-        r.Status = "approved"; r.Decided = DateTimeOffset.UtcNow; r.InvitationUrl = invitationUrl; r.InvitationExpires = expires;
+        r.Status = "approved"; r.Decided = DateTimeOffset.UtcNow; r.InvitationUrl = invitationUrl; r.InvitationExpires = expires; r.ReviewNote = "";
+    });
+    /// <summary>Nothing was created, so the request waits for a decision again.</summary>
+    public void ApprovalFailed(string id, string reason) => Update(id, r => { r.Status = "pending"; r.DecidedBy = ""; r.ReviewNote = reason; });
+    /// <summary>The administrator looked in Wizarr and found no invitation.</summary>
+    public void Reopen(string id) => Update(id, r => {
+        if (r.Status != "review-required") throw new RequestError(409, "Only a request that needs review can go back to the queue.");
+        r.Status = "pending"; r.DecidedBy = ""; r.ReviewNote = "";
     });
     public void ApprovalUncertain(string id) => Update(id, r => { r.Status = "review-required"; r.ReviewNote = "Wizarr did not return a confirmed result. Inspect its invitations before taking further action; no automatic retry was attempted."; });
     public void Deny(string id, string admin) => Update(id, r => {
-        if (r.Status != "pending") throw new RequestError(409, "Only pending requests can be declined.");
-        r.Status = "declined"; r.Decided = DateTimeOffset.UtcNow; r.DecidedBy = admin;
+        if (r.Status is not ("pending" or "review-required")) throw new RequestError(409, "This request has already been decided.");
+        r.Status = "declined"; r.Decided = DateTimeOffset.UtcNow; r.DecidedBy = admin; r.ReviewNote = "";
     });
     private void Update(string id, Action<AccessRequest> action)
     {

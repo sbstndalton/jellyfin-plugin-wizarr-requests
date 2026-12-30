@@ -67,6 +67,11 @@ public sealed class RequestsController(RequestStore store, WizarrClient wizarr) 
                 store.CompleteApproval(id, invitationUrl, invite.Expires);
                 return Ok(new { invitationUrl, invitationExpires = invite.Expires });
             }
+            catch (NotInvitedException e)
+            {
+                store.ApprovalFailed(id, e.Message);
+                return StatusCode(502, new { error = e.Message + " No invitation was created and the request is still pending." });
+            }
             catch (Exception)
             {
                 store.ApprovalUncertain(id);
@@ -80,6 +85,9 @@ public sealed class RequestsController(RequestStore store, WizarrClient wizarr) 
     public IActionResult Decline(string id) => Handle(() => {
         CheckOrigin(); store.Deny(id, User.Identity?.Name ?? "Jellyfin administrator"); return new { status = "declined" };
     });
+
+    [Authorize(Policy = Policies.RequiresElevation), HttpPost("admin/requests/{id}/reopen")]
+    public IActionResult Reopen(string id) => Handle(() => { CheckOrigin(); store.Reopen(id); return new { status = "pending" }; });
 
     private IActionResult Handle(Func<object> operation)
     {

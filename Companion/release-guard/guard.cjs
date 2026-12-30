@@ -4,8 +4,10 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const { TextDecoder } = require('node:util');
+const { pipeline } = require('node:stream');
 const MAX_BODY = 8 * 1024 * 1024;
-const HOME_SOURCE = /^(WEBDL|WEBRip|Bluray|DVD)(?:-|$)/i;
+// Radarr calls Blu-ray remuxes "Remux-1080p" and full discs "BR-DISK"; Sonarr says "Bluray-1080p Remux".
+const HOME_SOURCE = /^(WEBDL|WEBRip|Bluray|Remux|BR-DISK|DVD)(?:-|$)/i;
 class Held extends Error {}
 
 function torrentName(bytes) {
@@ -157,10 +159,14 @@ function createServer(kind, config, dependencies = {}) {
     }
     const headers = cleanHeaders(req.headers); headers['content-length'] = body.length;
     const proxy = request({ hostname: upstream.hostname, port:upstream.port || 80, method:req.method, path:req.url, headers, timeout:30000 }, back => {
-      res.writeHead(back.statusCode, cleanHeaders(back.headers)); back.pipe(res);
+      res.writeHead(back.statusCode, cleanHeaders(back.headers));
+      pipeline(back, res, () => {}); // a cut-off answer closes the client's connection instead of leaving it waiting
     });
     proxy.on('timeout', () => proxy.destroy(new Error('Upstream timeout')));
-    proxy.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end('qBittorrent unavailable'); });
+    proxy.on('error', () => {
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(502); res.end('qBittorrent unavailable');
+    });
     req.on('aborted', () => proxy.destroy()); proxy.end(body);
   });
   server.requestTimeout = 60000; server.headersTimeout = 15000;
@@ -168,8 +174,12 @@ function createServer(kind, config, dependencies = {}) {
 }
 if (require.main === module) {
   const config = JSON.parse(fs.readFileSync(process.env.RELEASE_GUARD_CONFIG || '/config/private.json', 'utf8'));
-  for (const kind of ['radarr','sonarr']) {
-    createServer(kind, config).listen(config[kind].port, config.listenHost, () => console.log(JSON.stringify({ service:kind, outcome:'listening' })));
-  }
+  const servers = ['radarr','sonarr'].map(kind =>
+    createServer(kind, config).listen(config[kind].port, config.listenHost, () => console.log(JSON.stringify({ service:kind, outcome:'listening' }))));
+  // As a container's first process, Node ignores a stop request unless it handles it. Docker then waits 10 seconds.
+  for (const signal of ['SIGTERM','SIGINT']) process.once(signal, () => {
+    for (const server of servers) server.close();
+    setTimeout(() => process.exit(0), 2000).unref();
+  });
 }
 module.exports = { Held, torrentName, addTitles, verifyRelease, checkTitle, createServer };

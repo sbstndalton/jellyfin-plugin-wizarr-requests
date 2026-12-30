@@ -41,6 +41,7 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build Jellyfin.Plugin.WizarrRequests.csproj -c Release
       - run: dotnet run --project tests/IntegrationTests.csproj -c Release
+      - run: node tests/request.test.mjs && node tests/handoff.test.mjs
       - name: Attach the plugin zip and list it in the catalog
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,10 +50,12 @@ jobs:
         run: |
           V=${TAG#v}
           ZIP="Wizarr-Requests-$V.0.zip"
-          zip -j "$ZIP" bin/Release/net10.0/Jellyfin.Plugin.WizarrRequests.dll meta.json
-          gh release upload "$TAG" "$ZIP" --repo "$REPO"
-          SUM=$(md5sum "$ZIP" | cut -d' ' -f1)
           git fetch origin main
+          # Run again after a late failure: the catalog holds this zip's checksum, so leave both as they are.
+          if git show origin/main:manifest.json | grep -qF "\"version\": \"$V.0\""; then echo "$V.0 is already in the catalog"; exit 0; fi
+          zip -j "$ZIP" bin/Release/net10.0/Jellyfin.Plugin.WizarrRequests.dll meta.json
+          gh release upload "$TAG" "$ZIP" --repo "$REPO" --clobber
+          SUM=$(md5sum "$ZIP" | cut -d' ' -f1)
           git switch -C main origin/main
           printf '%s' "$NOTES" | node .github/scripts/manifest-add.mjs "$V.0" \
             "https://github.com/$REPO/releases/download/$TAG/$ZIP" "$SUM" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -62,7 +65,8 @@ jobs:
           git push origin main
 
   images:
-    if: github.event.release.prerelease == false
+    # Only after the version check and the plugin's tests, so that a mistyped tag reaches no server
+    needs: plugin
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -91,7 +95,6 @@ jobs:
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
           FOLDER: ${{ matrix.folder }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Name the release tag like v1.3.0."; exit 1; }
           V=${TAG#v}
           docker build --build-arg VERSION="$V" --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:$V" "$FOLDER"
           docker push "$IMAGE:$V"

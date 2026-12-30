@@ -65,12 +65,20 @@ public sealed class SeerrCleanupClient
 
 public sealed class SeerrCleanupProcessor(SeerrCleanupStore store, SeerrCleanupClient client, ILogger<SeerrCleanupProcessor> logger)
 {
+    private bool _queueUnreadable;
+
     public async Task RunOnce(PluginConfiguration config, Func<Guid, bool> userStillExists, CancellationToken token = default)
     {
         if (!config.SeerrCleanupEnabled) return;
         IReadOnlyList<CleanupJob> jobs;
-        try { jobs = store.List(); }
-        catch (Exception ex) when (ex is IOException or JsonException) { logger.LogError("Seerr cleanup queue needs manual review; no deletions attempted."); return; }
+        try { jobs = store.List(); _queueUnreadable = false; }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            // The worker comes by every few seconds, so say it once.
+            if (!_queueUnreadable) logger.LogError("Seerr cleanup queue needs manual review; no deletions attempted.");
+            _queueUnreadable = true;
+            return;
+        }
         foreach (var job in jobs.Where(j => j.State == "pending" && (j.RetryAfter is null || j.RetryAfter <= DateTimeOffset.UtcNow)))
         {
             token.ThrowIfCancellationRequested();
