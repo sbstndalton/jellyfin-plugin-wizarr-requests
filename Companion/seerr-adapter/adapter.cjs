@@ -36,12 +36,12 @@ const server = http.createServer((request, response) => {
   };
   const headers = { ...request.headers };
   if (headers.accept?.includes('text/html')) { headers['accept-encoding'] = 'identity'; delete headers['if-none-match']; delete headers['if-modified-since']; }
-  const proxy = http.request({ hostname: upstream.hostname, port: upstream.port, path: request.url, method: request.method, headers, timeout: 30000 }, remote => {
-    proxy.setTimeout(0);
+  const proxy = http.request({ hostname: upstream.hostname, port: upstream.port, path: request.url, method: request.method, headers, timeout: Number(process.env.SEERR_TIMEOUT_MS || 30000) }, remote => {
     const replyHeaders = { ...remote.headers };
     const encoding = replyHeaders['content-encoding'] || 'identity';
     const isHtml = request.method === 'GET' && remote.statusCode === 200 && /^text\/html\b/i.test(replyHeaders['content-type'] || '');
     if (!isHtml || (encoding !== 'identity' && !decoders[encoding])) {
+      proxy.setTimeout(0); // live updates and media may pause; a page may not, because it is held until it is whole
       response.writeHead(remote.statusCode, replyHeaders); pipeline(remote, response, () => {}); return;
     }
     for (const name of ['transfer-encoding', 'content-encoding', 'content-length', 'etag', 'last-modified']) delete replyHeaders[name];

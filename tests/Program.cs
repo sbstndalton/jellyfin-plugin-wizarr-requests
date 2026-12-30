@@ -33,11 +33,14 @@ app.MapPost("/fake/api/invitations", async (HttpRequest request) => {
     if (remoteStatus != 0) return Results.StatusCode(remoteStatus);
     return Results.Json(new { invitation = new { code = "SYNTH12345", expires = "2026-10-25T12:00:00Z" } }, statusCode: 201);
 });
+app.MapGet("/fake/api/libraries", (HttpRequest request) => request.Headers["X-API-Key"] != "synthetic-integration-key" ? Results.Unauthorized()
+    : Results.Json(new { libraries = new object[] { new { id = 4, server_id = (int?)7 }, new { id = 5, server_id = (int?)7 }, new { id = 6, server_id = (int?)8 }, new { id = 9, server_id = (int?)null } } }));
 var cleanupMode = "normal"; var seerrDeletes = 0; var seerrLookups = 0; var deletedSeerrId = 0;
 app.MapGet("/fake/api/v1/user/jellyfin/{id}", (string id, HttpRequest request) => {
     if (request.Headers["X-Api-Key"] != "synthetic-seerr-key") return Results.Unauthorized();
     seerrLookups++;
-    if (cleanupMode == "absent") return Results.NotFound();
+    if (cleanupMode == "absent") return Results.Json(new { message = "User not found." }, statusCode: 404);
+    if (cleanupMode == "proxy") return Results.Content("<html>404 page not found</html>", "text/html", statusCode: 404);
     if (cleanupMode == "failure") return Results.StatusCode(503);
     return Results.Json(new { id = cleanupMode == "owner" ? 1 : 42, jellyfinUserId = cleanupMode == "mismatch" ? Guid.NewGuid().ToString("N") : id });
 });
@@ -106,7 +109,22 @@ try
     Check(await StaysPending("API key"), "a refused API key leaves the request pending and says why");
     Plugin.Instance.Configuration.WizarrApiKey = "synthetic-integration-key";
     foreach (var code in new[] { 302, 400, 404 }) { remoteStatus = code; Check(await StaysPending($"HTTP {code}"), $"HTTP {code} from Wizarr leaves the request pending"); }
+    remoteStatus = 408;
+    var slow = store.Submit(input with { Name="Slow applicant" },"synthetic-slow",DateTimeOffset.UtcNow);
+    Check((await Call($"/WizarrRequests/admin/requests/{slow.Id}/approve",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.BadGateway && store.Status(slow.Id,slow.Token).Status == "review-required", "HTTP 408 may hide an invitation, so it needs review");
     remoteStatus = 0;
+    var made = creations; var right = Plugin.Instance.Configuration.LibraryIds;
+    foreach (var wrong in new[] { 6, 9, 999 }) { Plugin.Instance.Configuration.LibraryIds = [4, wrong]; Check(await StaysPending($"no library {wrong} ") && creations == made, $"library {wrong}, not on this server, creates no invitation"); }
+    Plugin.Instance.Configuration.LibraryIds = right;
+    var full = store.Submit(input with { Name="Full disk applicant" },"synthetic-full",DateTimeOffset.UtcNow);
+    var approving = Call($"/WizarrRequests/admin/requests/{full.Id}/approve",HttpMethod.Post,"admin");
+    while (store.Status(full.Id,full.Token).Status != "approving") await Task.Delay(2);
+    Check((await Call($"/WizarrRequests/admin/requests/{full.Id}/reopen",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.Conflict, "a running approval cannot be reopened");
+    Directory.CreateDirectory(Path.Combine(directory,"requests.json.tmp")); // saving now fails, as on a full disk
+    var unsaved = await approving;
+    Check(unsaved.StatusCode == HttpStatusCode.InternalServerError && (await Json(unsaved)).GetProperty("error").GetString()!.Contains("/j/SYNTH12345"), "an invitation that could not be saved is shown to the administrator");
+    Directory.Delete(Path.Combine(directory,"requests.json.tmp"));
+    Check((await Call($"/WizarrRequests/admin/requests/{full.Id}/decline",HttpMethod.Post,"admin")).StatusCode == HttpStatusCode.OK, "and its request is not stuck");
     var working = Plugin.Instance.Configuration.WizarrApiUrl; Plugin.Instance.Configuration.WizarrApiUrl = "http://127.0.0.1:1";
     Check(await StaysPending("could not be reached"), "an unreachable Wizarr leaves the request pending");
     Plugin.Instance.Configuration.WizarrApiUrl = working;
@@ -141,6 +159,8 @@ try
     Check(seerrDeletes == 1 && deletedSeerrId == 42 && cleanup.List().Count == 0, "deleted media identity removes exactly its matching Seerr account");
     cleanupMode = "absent"; cleanup.Enqueue(Guid.NewGuid()); await processor.RunOnce(config, _ => false);
     Check(seerrDeletes == 1 && cleanup.List().Count == 0, "missing Seerr account is an idempotent cleanup success");
+    cleanupMode = "proxy"; var hidden = Guid.NewGuid(); cleanup.Enqueue(hidden); await processor.RunOnce(config, _ => false);
+    Check(cleanup.List().Single().Attempts == 1, "a 404 page that is not Seerr's keeps the cleanup for later"); cleanup.Complete(hidden);
     cleanupMode = "owner"; var owner = Guid.NewGuid(); cleanup.Enqueue(owner); await processor.RunOnce(config, _ => false);
     Check(seerrDeletes == 1 && cleanup.List().Single().State == "protected-owner", "Seerr owner account is never deleted");
     cleanupMode = "mismatch"; var mismatch = Guid.NewGuid(); cleanup.Enqueue(mismatch); await processor.RunOnce(config, _ => false);

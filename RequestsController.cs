@@ -59,11 +59,12 @@ public sealed class RequestsController(RequestStore store, WizarrClient wizarr) 
             var config = Plugin.Instance.Configuration;
             WizarrClient.Validate(config);
             var request = store.BeginApproval(id, User.Identity?.Name ?? "Jellyfin administrator");
+            string? invitationUrl = null;
             try
             {
                 // Do not use RequestAborted: the persisted decision must finish if the browser leaves.
                 var invite = await wizarr.Create(config, CancellationToken.None);
-                var invitationUrl = config.PrefillUsername ? invite.Url + "?username=" + Uri.EscapeDataString(request.Name) : invite.Url;
+                invitationUrl = config.PrefillUsername ? invite.Url + "?username=" + Uri.EscapeDataString(request.Name) : invite.Url;
                 store.CompleteApproval(id, invitationUrl, invite.Expires);
                 return Ok(new { invitationUrl, invitationExpires = invite.Expires });
             }
@@ -72,11 +73,16 @@ public sealed class RequestsController(RequestStore store, WizarrClient wizarr) 
                 store.ApprovalFailed(id, e.Message);
                 return StatusCode(502, new { error = e.Message + " No invitation was created and the request is still pending." });
             }
+            catch (Exception) when (invitationUrl != null)
+            {
+                return StatusCode(500, new { error = "The invitation was made, but Jellyfin could not save it. Send it yourself: " + invitationUrl + " Then check the free space on the server and decline this request." });
+            }
             catch (Exception)
             {
                 store.ApprovalUncertain(id);
                 return StatusCode(502, new { error = "Approval needs review. Check Wizarr for an invitation before retrying; no account has been created by this plugin." });
             }
+            finally { store.EndApproval(id); }
         }
         catch (RequestError e) { return StatusCode(e.Status, new { error = e.Message }); }
     }

@@ -3,6 +3,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { once } = require('node:events');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { Held, torrentName, addTitles, verifyRelease, checkTitle, createServer } = require('./guard.cjs');
 const NOW = Date.parse('2026-10-18T12:00:00Z');
 const movie = { movie:{ id:1 }, parsedMovieInfo:{ quality:{ quality:{ name:'WEBDL-1080p' } } } };
@@ -83,4 +87,38 @@ test('an answer that qBittorrent breaks off ends the request instead of leaving 
   guard.listen(0,'127.0.0.1');await once(guard,'listening');t.after(()=>guard.close());
   const r=await fetch('http://127.0.0.1:'+guard.address().port+'/api/v2/torrents/info',{signal:AbortSignal.timeout(5000)});
   await assert.rejects(r.text(),error=>error.name!=='TimeoutError');
+});
+test('an error page or a redirect from Radarr counts as no answer',async(t)=>{
+  const wrong=http.createServer((req,res)=>{
+    if(req.url.startsWith('/moved')){res.writeHead(302,{Location:'/ok'+req.url.slice(6)});res.end();return;}
+    res.writeHead(req.url.startsWith('/ok')?200:500,{'Content-Type':'application/json'});
+    res.end(JSON.stringify(req.url.includes('/parse')?movie:{id:1,digitalRelease:'2000-01-01'}));
+  });
+  wrong.listen(0,'127.0.0.1');await once(wrong,'listening');t.after(()=>wrong.close());
+  const url='http://127.0.0.1:'+wrong.address().port;
+  await checkTitle('radarr','Film',{url:url+'/ok',apiKey:'synthetic'});
+  for(const part of ['/broken','/moved']) await assert.rejects(checkTitle('radarr','Film',{url:url+part,apiKey:'synthetic'}));
+});
+test('episodes of another series, unknown absolute numbers and extras are held',()=>{
+  assert.throws(()=>verifyRelease('sonarr',tv,[{...episode,seriesId:9}],NOW),Held);
+  const p=structuredClone(tv);p.parsedEpisodeInfo.absoluteEpisodeNumbers=[7,8];
+  assert.throws(()=>verifyRelease('sonarr',p,[{...episode,absoluteEpisodeNumber:7}],NOW),Held);
+  const extra=structuredClone(tv);extra.parsedEpisodeInfo.isSeasonExtra=true;
+  assert.throws(()=>verifyRelease('sonarr',extra,[episode],NOW),Held);
+});
+test('an unexpected file and an oversized add request are held',async(t)=>{
+  const form=new FormData();form.set('torrents',new Blob([torrent('Film.2026.1080p.WEB-DL')]),'a.torrent');form.set('other',new Blob(['x']),'b');
+  const r=new Request('http://unused',{method:'POST',body:form});
+  await assert.rejects(addTitles(Buffer.from(await r.arrayBuffer()),r.headers.get('content-type')),/Unexpected uploaded file/);
+  const guard=createServer('radarr',{qbittorrentUrl:'http://127.0.0.1:1/',radarr:{}},{check:async()=>{},request:()=>{assert.fail('Must not forward');}});
+  guard.listen(0,'127.0.0.1');await once(guard,'listening');t.after(()=>guard.close());
+  const reply=await fetch('http://127.0.0.1:'+guard.address().port+'/api/v2/torrents/add',{method:'POST',body:new URLSearchParams({urls:'magnet:?xt=x&dn=Film',pad:'x'.repeat(8*1024*1024)})});
+  assert.equal(reply.status,409);assert.match(await reply.text(),/exceeds limit/);
+});
+test('a stop request ends the service at once',{skip:process.platform==='win32'},async()=>{
+  const file=path.join(fs.mkdtempSync(path.join(os.tmpdir(),'guard-')),'config.json');
+  fs.writeFileSync(file,JSON.stringify({listenHost:'127.0.0.1',qbittorrentUrl:'http://127.0.0.1:1/',radarr:{port:0},sonarr:{port:0}}));
+  const child=spawn(process.execPath,[path.join(__dirname,'guard.cjs')],{env:{...process.env,RELEASE_GUARD_CONFIG:file}});
+  let lines='';for await(const data of child.stdout){lines+=data;if(lines.split('listening').length>2)break;}
+  child.kill('SIGTERM');assert.deepEqual(await once(child,'exit'),[0,null]);
 });

@@ -98,5 +98,9 @@ jobs:
           V=${TAG#v}
           docker build --build-arg VERSION="$V" --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:$V" "$FOLDER"
           docker push "$IMAGE:$V"
+          # Servers install "stable" by themselves, so running an older release again must not move it back.
+          git fetch -q origin main
+          NEWEST=$(git show FETCH_HEAD:manifest.json | jq -r '.[0].versions[0].version')
+          if [ "$NEWEST" != "$V.0" ]; then echo "$NEWEST is the newest release, so stable stays there"; exit 0; fi
           docker tag "$IMAGE:$V" "$IMAGE:stable"
           docker push "$IMAGE:stable"

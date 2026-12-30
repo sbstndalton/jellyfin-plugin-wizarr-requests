@@ -34,6 +34,7 @@ public sealed class RequestStore
     private readonly object _gate = new();
     private readonly string _file;
     private readonly string _salt;
+    private readonly HashSet<string> _working = []; // approvals that this process is waiting on
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
     public RequestStore(string directory)
@@ -44,18 +45,7 @@ public sealed class RequestStore
         var saltFile = Path.Combine(directory, "address-salt");
         if (!File.Exists(saltFile)) { File.WriteAllText(saltFile, Convert.ToHexString(RandomNumberGenerator.GetBytes(32))); Private(saltFile); }
         _salt = File.ReadAllText(saltFile);
-        // Never replace malformed data with an empty queue.
-        lock (_gate)
-        {
-            var requests = Load();
-            var interrupted = requests.Where(r => r.Status == "approving").ToList();
-            foreach (var request in interrupted)
-            {
-                request.Status = "review-required";
-                request.ReviewNote = "Jellyfin restarted during approval. Inspect Wizarr for an invitation before taking further action; no automatic retry was attempted.";
-            }
-            if (interrupted.Count > 0) Save(requests);
-        }
+        lock (_gate) Load(); // Never replace malformed data with an empty queue.
     }
 
     public SubmittedRequest Submit(ProfileInput input, string address, DateTimeOffset now)
@@ -103,10 +93,13 @@ public sealed class RequestStore
             if (request.Status != "pending") throw new RequestError(409, "This request has already been reviewed or is being processed. Refresh the queue.");
             request.Status = "approving"; request.DecidedBy = admin;
             Save(requests); // Persist before touching Wizarr. Uncertain remote outcomes are never automatically retried.
+            _working.Add(id);
             return request;
         }
     }
 
+    /// <summary>Call when an approval has ended, also when its result could not be saved.</summary>
+    public void EndApproval(string id) { lock (_gate) _working.Remove(id); }
     public void CompleteApproval(string id, string invitationUrl, DateTimeOffset? expires) => Update(id, r => {
         if (r.Status != "approving") throw new RequestError(409, "Approval state changed; inspect Wizarr before retrying.");
         r.Status = "approved"; r.Decided = DateTimeOffset.UtcNow; r.InvitationUrl = invitationUrl; r.InvitationExpires = expires; r.ReviewNote = "";
@@ -132,7 +125,17 @@ public sealed class RequestStore
             Save(requests);
         }
     }
-    private List<AccessRequest> Load() => File.Exists(_file) ? JsonSerializer.Deserialize<List<AccessRequest>>(File.ReadAllText(_file), Json) ?? throw new InvalidDataException("Request queue is invalid.") : [];
+    private List<AccessRequest> Load()
+    {
+        if (!File.Exists(_file)) return [];
+        var requests = JsonSerializer.Deserialize<List<AccessRequest>>(File.ReadAllText(_file), Json) ?? throw new InvalidDataException("Request queue is invalid.");
+        foreach (var request in requests.Where(r => r.Status == "approving" && !_working.Contains(r.Id)))
+        {
+            request.Status = "review-required";
+            request.ReviewNote = "The approval was cut off before its result was saved. Inspect Wizarr for an invitation before taking further action; no automatic retry was attempted.";
+        }
+        return requests;
+    }
     private void Save(List<AccessRequest> requests)
     {
         var temp = _file + ".tmp";
