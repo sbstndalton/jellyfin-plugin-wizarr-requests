@@ -6,7 +6,7 @@ Before forwarding a torrent-add request, it reads the torrent's actual info name
 
 - Movies require a known digital or physical release date that has arrived. A cinema date alone never qualifies.
 - Every TV episode included must have a known air date in the past. Season packs are checked against the entire known season.
-- Only WEB-DL, WEBRip, DVD or Blu-ray quality classifications qualify. Broadcast, cinema, screener and unknown sources are held.
+- Only WEB-DL, WEBRip, DVD or Blu-ray quality classifications qualify, remuxes and full discs included. Broadcast, cinema, screener and unknown sources are held.
 - Missing identities, unsupported add formats, missing dates and metadata outages fail closed. Remote torrent URLs are not fetched; upload a torrent file or use a named magnet.
 
 Other modern qBittorrent API calls are proxied, retaining its native login cookies. Bind to a private interface reachable by the Arr containers; do not publish this as a public endpoint. Point each Arr download client at its corresponding listener. Keep its existing qBittorrent credentials. The bridge supports fixed HTTP upstream origins and no legacy API routes.

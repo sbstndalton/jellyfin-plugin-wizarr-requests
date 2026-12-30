@@ -49,9 +49,11 @@ public sealed class SeerrCleanupClient
         client.DefaultRequestHeaders.Add("X-Api-Key", config.SeerrApiKey);
         var root = config.SeerrApiUrl.TrimEnd('/') + "/api/v1/user/";
         using var lookup = await client.GetAsync(root + "jellyfin/" + deletedUserId.ToString("N"), token);
-        if (lookup.StatusCode == HttpStatusCode.NotFound) return "absent";
-        lookup.EnsureSuccessStatusCode();
+        if (lookup.StatusCode != HttpStatusCode.NotFound) lookup.EnsureSuccessStatusCode();
+        // Not JSON means that something else answered, such as a proxy while Seerr is down. The job is then tried again.
         using var data = JsonDocument.Parse(await lookup.Content.ReadAsStringAsync(token));
+        if (lookup.StatusCode == HttpStatusCode.NotFound)
+            return data.RootElement.ValueKind == JsonValueKind.Object && data.RootElement.TryGetProperty("message", out _) ? "absent" : throw new HttpRequestException("Not an answer from Seerr.");
         var user = data.RootElement;
         if (!user.TryGetProperty("jellyfinUserId", out var linked) || !Guid.TryParse(linked.GetString(), out var mediaId) || mediaId != deletedUserId)
             return "identity-review";
@@ -65,12 +67,20 @@ public sealed class SeerrCleanupClient
 
 public sealed class SeerrCleanupProcessor(SeerrCleanupStore store, SeerrCleanupClient client, ILogger<SeerrCleanupProcessor> logger)
 {
+    private bool _queueUnreadable;
+
     public async Task RunOnce(PluginConfiguration config, Func<Guid, bool> userStillExists, CancellationToken token = default)
     {
         if (!config.SeerrCleanupEnabled) return;
         IReadOnlyList<CleanupJob> jobs;
-        try { jobs = store.List(); }
-        catch (Exception ex) when (ex is IOException or JsonException) { logger.LogError("Seerr cleanup queue needs manual review; no deletions attempted."); return; }
+        try { jobs = store.List(); _queueUnreadable = false; }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            // The worker comes by every few seconds, so say it once.
+            if (!_queueUnreadable) logger.LogError("Seerr cleanup queue needs manual review; no deletions attempted.");
+            _queueUnreadable = true;
+            return;
+        }
         foreach (var job in jobs.Where(j => j.State == "pending" && (j.RetryAfter is null || j.RetryAfter <= DateTimeOffset.UtcNow)))
         {
             token.ThrowIfCancellationRequested();

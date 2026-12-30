@@ -4,7 +4,7 @@ A Jellyfin plugin for **requesting access before receiving a Wizarr invitation**
 
 Visitors fill out a short profile wizard. A Jellyfin administrator reviews the request and approves or declines it. Only approval calls Wizarr’s API to create a personal, single-use invitation.
 
-**Early release. Tested with Jellyfin 12.2.0 and Wizarr 2026.10.1.** Other versions and third-party Jellyfin clients have not been qualified. Please back up your server configuration before installing.
+**Early release. Tested with Jellyfin 12.2.0 and Wizarr 2026.10.1. Its invitation request also works with the 2026.12.0 fork.** Other versions and third-party Jellyfin clients have not been qualified. Please back up your server configuration before installing.
 
 ## The flow
 
@@ -34,7 +34,7 @@ Then install **Wizarr Requests** from the catalog, restart when playback is idle
 ### Manual installation
 
 1. Download the plugin ZIP from [Releases](https://github.com/sbstndalton/jellyfin-plugin-wizarr-requests/releases).
-2. Extract it into a new directory beneath Jellyfin’s `plugins` directory, for example `Wizarr Requests_1.2.1.0`. The directory should directly contain `Jellyfin.Plugin.WizarrRequests.dll` and `meta.json`.
+2. Extract it into a new directory beneath Jellyfin’s `plugins` directory, for example `Wizarr Requests_1.3.0.0`. The directory should directly contain `Jellyfin.Plugin.WizarrRequests.dll` and `meta.json`.
 3. Restart Jellyfin when nobody is playing media.
 4. Open **Dashboard → Plugins → Wizarr Requests** and expand **Connection settings**.
 5. Set your display name, internal Wizarr API URL, public HTTPS Wizarr URL, Wizarr API key, server ID and explicit comma-separated Wizarr library IDs. Wizarr’s authenticated `GET /api/servers` and `GET /api/libraries` endpoints provide those IDs.
@@ -77,7 +77,7 @@ Approved invitations are normal Wizarr invitations and can be managed through He
 
 ### Delete the linked Seerr account
 
-Version 1.1 adds optional cleanup when a Jellyfin profile is deleted, including deletion through Jellyfin's own dashboard. In the plugin's connection settings, enable **Delete the linked Seerr account**, then enter your Seerr/Jellyseerr API URL and API key. This option is off by default and works independently of accepting new access requests.
+Version 1.1 adds optional cleanup when a Jellyfin profile is deleted, including deletion through Jellyfin's own dashboard. In the plugin's connection settings, enable **Delete the linked Seerr account**, then enter your Seerr/Jellyseerr API URL and API key. This option is off by default and works without the Wizarr settings, which are needed only to accept access requests.
 
 The plugin records Jellyfin's user-deleted event and resolves the Seerr account by the exact Jellyfin user UUID. It never matches accounts by name or email. Cleanup runs in the background, normally within a few seconds. **Seerr's native account deletion also deletes that account's requests.** The Seerr owner (ID 1), mismatched identities, and Jellyfin accounts restored before cleanup are protected and require manual review.
 
@@ -89,8 +89,11 @@ If Seerr is unavailable, cleanup remains in the plugin data folder's `seerr-clea
 - Applicants’ passwords are never collected or stored by this plugin.
 - Status secrets are random 256-bit tokens. Only their hashes are stored. The private status URL puts the secret in its fragment, not a query parameter.
 - Public status responses do not return the submitted name or note. The admin queue and all decisions require Jellyfin’s administrator authorization policy.
+- Behind a reverse proxy, add the proxy to Jellyfin’s **Known proxies**. Otherwise all visitors share the proxy’s address, and with it the limit of five requests per day.
 - Submission throttling limits an address to five requests per day and the whole server to 100 per hour. An identical name and note from the same address is limited for 24 hours. A hidden spam field and cross-origin checks are included. This is basic abuse protection, not a CAPTCHA or comprehensive anti-spam service.
-- If Wizarr’s response is uncertain, or Jellyfin restarts during approval, the request becomes **review-required**. The plugin does not blindly issue a second invitation. Inspect Wizarr and share any successfully created invitation manually.
+- Before each invitation the plugin checks that Wizarr has the configured library IDs, because Wizarr versions before 2026.12.0-sbstndalton.1 open every library for an ID they don’t know.
+- If Wizarr can’t be reached or refuses (a wrong key, server or library ID), no invitation exists. The request stays pending and the page says what to correct.
+- If Wizarr’s response is uncertain, or Jellyfin restarts during approval, the request becomes **review-required**. The plugin does not blindly issue a second invitation. Look in Wizarr first. If there is an invitation, share it yourself and decline the request here. If there is none, put the request back in the queue.
 - Requests are retained until the administrator removes the plugin data. No automatic retention cleanup or account revocation is implemented. Back up this directory along with Jellyfin’s configuration.
 
 Keep Jellyfin’s configuration and backups private: the Wizarr API key is stored in the standard plugin configuration XML. Avoid publishing that XML or the request queue.
@@ -102,6 +105,8 @@ Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), th
 ```sh
 dotnet build -c Release
 dotnet run --project tests/IntegrationTests.csproj -c Release
+node tests/request.test.mjs && node tests/handoff.test.mjs && node tests/adapter.test.mjs
+node --test Companion/release-guard/guard.test.cjs
 ```
 
 The executable test harness uses loopback HTTP, synthetic profiles, mock admin/user identities and a mock Wizarr API. It verifies submission-only behavior, authorization boundaries, private status tokens, concurrency, invitation flags, throttling, persistence and uncertain-result handling. It never contacts a real media server.
@@ -110,11 +115,9 @@ Build output: `bin/Release/net10.0/Jellyfin.Plugin.WizarrRequests.dll`. Package 
 
 The source follows Jellyfin’s plugin/controller model and Wizarr’s invitation API. It is a community project, not an official Jellyfin, Wizarr or Helmarr integration.
 
-## License
+## Optional companions
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
-
-### Optional Jellyfin → Seerr link sign-in
+### Jellyfin → Seerr link sign-in
 
 Version 1.2 adds a browser handoff using **native Jellyfin Quick Connect and native Seerr authentication**. It does not fork either server, send a Jellyfin bearer token to Seerr, put credentials in a link, or share cookies across subdomains.
 
@@ -126,8 +129,6 @@ An ordinary external Seerr link signs in through a temporary hidden frame on the
 
 The background handoff requires compatible frame/cookie policies; the deployment verified here uses sibling subdomains on the same site. Different sites or restrictive third-party-cookie/frame policies can prevent it. A separate native client or independently hosted web shell may not load the plugin scripts. On failure, the source page offers ordinary Seerr navigation. This is a small plugin-and-static-page integration, not a promise of compatibility with every future server release.
 
-Validation includes 43 .NET integration checks, 12 browser-protocol checks and 4 HTTP adapter checks, isolated native plugin/script loading and Seerr static-page hosting, and a desktop browser handoff through the native Quick Connect endpoint.
-
 ### Seerr → Jellyfin in the current tab
 
 `Companion/seerr-handoff/same-tab.js` intercepts ordinary links to the exact Jellyfin origin configured in `config.js`. It leaves other destinations and explicit modifier-clicks alone. Load `config.js` then `same-tab.js` on Seerr pages through your reverse proxy, or use the optional small Node adapter in `Companion/seerr-adapter/adapter.cjs`. The adapter inserts those two static scripts into HTML; API and asset responses stream through unchanged. It requires no Seerr source changes or custom image.
@@ -136,6 +137,10 @@ For the provided adapter's default host-network setup, bind the upstream Seerr c
 
 When updating the companion, deploy the versioned HTML and JavaScript together so cached older scripts cannot break the handoff. No Jellyfin access token or Quick Connect secret is transported in a URL by the current frame-based implementation. The normal HTTP adapter does not implement WebSocket upgrade forwarding; reconsider it if a future Seerr release needs that transport.
 
-### Optional download release check
+### Download release check
 
 The separate [release guard](Companion/release-guard/README.md) checks Radarr/Sonarr torrent additions before forwarding them to qBittorrent. Movies need a confirmed past digital/disc release date, TV episodes need known past air dates, and both need a web/disc source classification. Unknown dates and metadata outages hold the download. Existing requests can remain monitored while waiting. It uses native APIs and does not require an upstream fork. See its README for installation, limitations, and synthetic tests.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
