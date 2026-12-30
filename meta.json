@@ -9,5 +9,5 @@
   "targetAbi": "12.2.0.0",
   "timestamp": "2026-10-18T16:00:00Z",
   "status": "Active",
-  "autoUpdate": false
+  "autoUpdate": true
 }
